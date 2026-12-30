@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Research Assistant</title>
+  <style>
+    
+    body {
+      font-family: Arial, sans-serif;
+      max-width: 860px;
+      margin: 36px auto;
+      padding: 0 16px;
+      background: #f7f9fc;
+      color: #1a202c;
+    }
+    .card {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    h1 { margin-top: 0; }
+    h3 { margin-top: 0; }
+    button {
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      padding: 10px 16px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    button:hover { background: #1d4ed8; }
+    button:disabled { background: #94a3b8; cursor: not-allowed; }
+    .row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    input[type="text"] {
+      flex: 1;
+      min-width: 220px;
+      padding: 10px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+    }
+    pre {
+      white-space: pre-wrap;
+      background: #f1f5f9;
+      padding: 12px;
+      border-radius: 8px;
+    }
+    .cite {
+      border-left: 3px solid #2563eb;
+      padding-left: 10px;
+      margin: 10px 0;
+      font-size: 0.92rem;
+    }
+    #voiceStatus {
+      color: #475569;
+      display: block;
+      margin-top: 6px;
+      min-height: 18px;
+    }
+  </style>
+  <script src="/frontend/index.js"></script>
+</head>
+<body>
+  <h1>AI Research Assistant</h1>
+
+  <div class="card">
+    <h3>1. Upload Research PDFs</h3>
+    <div class="row">
+      <input type="file" id="pdfInput" accept=".pdf" />
+      <button type="button" onclick="uploadPdf()">Upload &amp; Index</button>
+    </div>
+    <p id="uploadStatus"></p>
+  </div>
+
+  <div class="card">
+    <h3>2. Ask a Question</h3>
+    <div class="row">
+      <input type="text" id="questionInput" placeholder="Ask something from the uploaded PDF..." />
+      <button type="button" id="micBtn" onclick="startVoiceInput()" title="Speak your question">🎤 Mic</button>
+      <button type="button" onclick="askQuestion()">Ask</button>
+    </div>
+    <small id="voiceStatus"></small>
+    <h4>Answer</h4>
+    <pre id="answerBox">Upload a PDF first to get started.</pre>
+    <h4>Citations</h4>
+    <div id="citationsBox"></div>
+  </div>
+
+  <div class="card">
+    <h3>3. Compare Uploaded Documents</h3>
+    <div class="row">
+      <input type="text" id="compareInput" placeholder="Ask a comparison question across 2+ uploaded PDFs..." />
+      <button type="button" onclick="compareDocs()">Compare</button>
+    </div>
+    <h4>Comparison Result</h4>
+    <pre id="compareBox">Upload at least two PDFs, then enter a topic to compare.</pre>
+    <h4>Sources</h4>
+    <div id="compareCitationsBox"></div>
+  </div>
+
+  <script>
+    async function uploadPdf() {
+      const fileInput = document.getElementById("pdfInput");
+      const statusEl = document.getElementById("uploadStatus");
+      if (!fileInput.files.length) {
+        statusEl.textContent = "Please choose a PDF file first.";
+        return;
+      }
+      const formData = new FormData();
+      formData.append("file", fileInput.files[0]);
+      statusEl.textContent = "Uploading and indexing...";
+      const res = await fetch("/upload", { method: "POST", body: formData });
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.textContent = "Error: " + (data.detail || "Upload failed");
+        return;
+      }
+      const sourcesText = Array.isArray(data.sources) && data.sources.length
+        ? ` | Indexed files: ${data.sources.join(", ")}`
+        : "";
+      statusEl.textContent = `Indexed "${data.filename}" (${data.chunks_indexed} chunks, total ${data.total_chunks})${sourcesText}.`;
+    }
+
+    async function askQuestion() {
+      const qInput = document.getElementById("questionInput");
+      const answerBox = document.getElementById("answerBox");
+      const citationsBox = document.getElementById("citationsBox");
+      const question = qInput.value.trim();
+      if (!question) return;
+
+      answerBox.textContent = "Searching...";
+      citationsBox.innerHTML = "";
+      const formData = new FormData();
+      formData.append("question", question);
+
+      const res = await fetch("/ask", { method: "POST", body: formData });
+      const data = await res.json();
+      if (!res.ok) {
+        answerBox.textContent = "Error: " + (data.detail || "Request failed");
+        return;
+      }
+      answerBox.textContent = data.answer;
+      citationsBox.innerHTML = (data.citations || [])
+        .map(c => `<div class="cite"><b>${c.source}</b> — Page ${c.page} (score: ${c.score})<br/>${c.excerpt}</div>`)
+        .join("");
+    }
+
+    async function compareDocs() {
+      const cInput = document.getElementById("compareInput");
+      const compareBox = document.getElementById("compareBox");
+      const compareCitationsBox = document.getElementById("compareCitationsBox");
+      const question = cInput.value.trim();
+      if (!question) return;
+
+      compareBox.textContent = "Comparing documents...";
+      compareCitationsBox.innerHTML = "";
+      const formData = new FormData();
+      formData.append("question", question);
+
+      const res = await fetch("/compare", { method: "POST", body: formData });
+      const data = await res.json();
+      if (!res.ok) {
+        compareBox.textContent = "Error: " + (data.detail || "Comparison failed");
+        return;
+      }
+      compareBox.textContent = data.answer;
+      compareCitationsBox.innerHTML = (data.citations || [])
+        .map(c => `<div class="cite"><b>${c.source}</b> — Page ${c.page} (score: ${c.score})<br/>${c.excerpt}</div>`)
+        .join("");
+    }
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let recognition = null;
+
+    if (SpeechRecognition) {
+      recognition = new SpeechRecognition();
+      recognition.lang = "en-IN";
+      recognition.interimResults = false;
+      recognition.maxAlternatives = 1;
+
+      recognition.onresult = (event) => {
+        const transcript = event.results[0][0].transcript;
+        document.getElementById("questionInput").value = transcript;
+        document.getElementById("voiceStatus").textContent = `Heard: "${transcript}"`;
+        if (transcript.trim()) {
+          askQuestion();
+        }
+      };
+
+      recognition.onerror = (event) => {
+        document.getElementById("voiceStatus").textContent = `Voice error: ${event.error}`;
+      };
+
+      recognition.onend = () => {
+        const statusEl = document.getElementById("voiceStatus");
+        if (statusEl.textContent.startsWith("Listening")) {
+          statusEl.textContent = "";
+        }
+      };
+    } else {
+      window.addEventListener("DOMContentLoaded", () => {
+        const micBtn = document.getElementById("micBtn");
+        if (micBtn) micBtn.disabled = true;
+        document.getElementById("voiceStatus").textContent = "Voice input needs Chrome or Edge.";
+      });
+    }
+
+    function startVoiceInput() {
+      const statusEl = document.getElementById("voiceStatus");
+      if (!recognition) {
+        statusEl.textContent = "Voice input is not supported in this browser.";
+        return;
+      }
+      try {
+        statusEl.textContent = "Listening... speak your question.";
+        recognition.start();
+      } catch (err) {
+        statusEl.textContent = "Microphone is already listening.";
+      }
+    }
+  </script>
+</body>
+</html>
