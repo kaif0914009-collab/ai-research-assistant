@@ -1,81 +1,155 @@
 ﻿import os
-from typing import Any, List, Optional
+from pathlib import Path
+from typing import List, Dict, Any
 import numpy as np
-from google import genai
+from pypdf import PdfReader
+from sentence_transformers import SentenceTransformer
+
+try:
+    from dotenv import load_dotenv
+    project_root = Path(__file__).resolve().parent.parent
+    load_dotenv(project_root / ".env")
+    load_dotenv(Path(__file__).resolve().parent / ".env")
+except Exception:
+    pass
+
+try:
+    from google import genai
+except Exception:
+    genai = None
 
 
 class RAGPipeline:
-    def __init__(self, api_key: Optional[str] = None, embedding_model: str = "gemini-embedding-001"):
-        resolved_key = api_key or os.getenv("GEMINI_API_KEY")
-        if not resolved_key:
-            raise ValueError("GEMINI_API_KEY environment variable is not set.")
-        self.client = genai.Client(api_key=resolved_key)
-        self.embedding_model = embedding_model
-        self.chunks: List[str] = []
-        self.embeddings: Optional[np.ndarray] = None
+    def __init__(self, model_name: str = "all-MiniLM-L6-v2", llm_model: str = "gemini-2.5-flash"):
+        self.model = SentenceTransformer(model_name)
+        self.llm_model = llm_model
+        self.chunks: List[Dict[str, Any]] = []
+        self.embeddings: np.ndarray | None = None
 
-    def _embed_texts(self, texts: List[str]) -> np.ndarray:
-        if not texts:
-            return np.zeros((0, 1), dtype=np.float32)
+        api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        self.client = genai.Client(api_key=api_key) if (genai and api_key) else None
 
-        response = self.client.models.embed_content(
-            model=self.embedding_model,
-            contents=texts,
-        )
-        vectors = [np.array(item.values, dtype=np.float32) for item in response.embeddings]
-        matrix = np.vstack(vectors)
-        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-        norms = np.where(norms == 0, 1e-10, norms)
-        return matrix / norms
-
-    def add_texts(self, texts: List[str]) -> None:
-        cleaned = [t.strip() for t in texts if t and t.strip()]
+    def _chunk_text(self, text: str, chunk_size: int = 500, overlap: int = 80) -> List[str]:
+        cleaned = " ".join(text.split())
         if not cleaned:
-            return
-        new_vecs = self._embed_texts(cleaned)
-        self.chunks.extend(cleaned)
-        if self.embeddings is None or len(self.embeddings) == 0:
-            self.embeddings = new_vecs
-        else:
-            self.embeddings = np.vstack([self.embeddings, new_vecs])
-
-    def index_text(self, text: str, chunk_size: int = 800, overlap: int = 120) -> int:
-        text = (text or "").strip()
-        if not text:
-            return 0
-        step = max(1, chunk_size - overlap)
-        pieces = []
-        for start in range(0, len(text), step):
-            piece = text[start : start + chunk_size].strip()
-            if piece:
-                pieces.append(piece)
-        self.add_texts(pieces)
-        return len(pieces)
-
-    def retrieve(self, query: str, top_k: int = 4) -> List[dict[str, Any]]:
-        if not self.chunks or self.embeddings is None or len(self.embeddings) == 0:
             return []
-        q_vec = self._embed_texts([query])[0]
-        scores = self.embeddings @ q_vec
-        k = min(max(1, top_k), len(self.chunks))
-        top_indices = np.argsort(scores)[::-1][:k]
-        return [
-            {"text": self.chunks[int(idx)], "score": float(scores[int(idx)])}
-            for idx in top_indices
+        chunks = []
+        start = 0
+        while start < len(cleaned):
+            end = start + chunk_size
+            chunks.append(cleaned[start:end])
+            start += max(1, chunk_size - overlap)
+        return chunks
+
+    def ingest_pdf(self, file_path: str | Path, source_name: str) -> int:
+        reader = PdfReader(str(file_path))
+        new_items: List[Dict[str, Any]] = []
+
+        for page_num, page in enumerate(reader.pages, start=1):
+            page_text = page.extract_text() or ""
+            for idx, chunk in enumerate(self._chunk_text(page_text)):
+                new_items.append({
+                    "text": chunk,
+                    "source": source_name,
+                    "page": page_num,
+                    "chunk_id": idx,
+                })
+
+        if not new_items:
+            return 0
+
+        texts = [item["text"] for item in new_items]
+        emb = self.model.encode(texts, convert_to_numpy=True, normalize_embeddings=True).astype("float32")
+
+        if self.embeddings is None:
+            self.embeddings = emb
+        else:
+            self.embeddings = np.vstack([self.embeddings, emb])
+
+        self.chunks.extend(new_items)
+        return len(new_items)
+
+    def retrieve(self, query: str, top_k: int = 4, min_score: float = 0.05) -> List[Dict[str, Any]]:
+        if not self.chunks or self.embeddings is None or len(self.chunks) == 0:
+            return []
+
+        q_emb = self.model.encode([query], convert_to_numpy=True, normalize_embeddings=True).astype("float32")[0]
+        scores = self.embeddings @ q_emb
+        k = min(top_k, len(self.chunks))
+        top_indices = np.argsort(-scores)[:k]
+
+        results: List[Dict[str, Any]] = []
+        for idx in top_indices:
+            score_val = float(scores[int(idx)])
+            if score_val < min_score:
+                continue
+            item = dict(self.chunks[int(idx)])
+            item["score"] = score_val
+            results.append(item)
+        return results
+
+    def _synthesize_with_llm(self, question: str, matches: List[Dict[str, Any]]) -> str:
+        context_block = "\n\n".join(
+            f"[Page {m['page']} - {m['source']}]: {m['text']}"
+            for m in matches
+        )
+        prompt = (
+            "You are an AI Research Assistant. Answer the user's question clearly, accurately, "
+            "and concisely using ONLY the provided document excerpts. Include inline page references "
+            "like (Page X) where helpful. If the answer is not present in the excerpts, state that "
+            "clearly instead of guessing.\n\n"
+            f"Document Excerpts:\n{context_block}\n\n"
+            f"Question: {question}\n"
+            "Answer:"
+        )
+
+        if self.client is not None:
+            try:
+                response = self.client.models.generate_content(
+                    model=self.llm_model,
+                    contents=prompt,
+                )
+                if response and getattr(response, "text", None):
+                    return response.text.strip()
+            except Exception as e:
+                fallback_note = f"(LLM call failed: {e}; showing retrieved excerpts instead.)\n\n"
+                return fallback_note + "\n\n".join(
+                    f"[Page {m['page']} - {m['source']}]: {m['text']}"
+                    for m in matches[:2]
+                )
+
+        return (
+            "(GEMINI_API_KEY not set—showing top retrieved excerpts.)\n\n"
+            + "\n\n".join(f"[Page {m['page']} - {m['source']}]: {m['text']}" for m in matches[:2])
+        )
+
+    def answer_question(self, question: str, top_k: int = 4, min_score: float = 0.05) -> Dict[str, Any]:
+        if not self.chunks or self.embeddings is None or len(self.chunks) == 0:
+            return {
+                "answer": "Please upload and index a PDF document first so I can answer questions from it.",
+                "citations": [],
+            }
+
+        matches = self.retrieve(question, top_k=top_k, min_score=min_score)
+        if not matches:
+            return {
+                "answer": "I could not find relevant passages in the uploaded document for that question.",
+                "citations": [],
+            }
+
+        synthesized_answer = self._synthesize_with_llm(question, matches)
+
+        citations = [
+            {
+                "source": m["source"],
+                "page": m["page"],
+                "score": round(m["score"], 3),
+                "excerpt": m["text"][:220] + ("..." if len(m["text"]) > 220 else ""),
+            }
+            for m in matches
         ]
 
-    def answer(self, query: str, top_k: int = 4, model: str = "gemini-2.5-flash") -> str:
-        results = self.retrieve(query, top_k=top_k)
-        context_block = "\n\n---\n\n".join(item["text"] for item in results) if results else "No indexed context available."
-
-        prompt = (
-            "Answer the user's question clearly using the provided context when relevant. "
-            "If the context does not contain the answer, say what is missing.\n\n"
-            f"Context:\n{context_block}\n\n"
-            f"Question:\n{query}"
-        )
-        response = self.client.models.generate_content(
-            model=model,
-            contents=prompt,
-        )
-        return response.text or ""
+        return {
+            "answer": synthesized_answer,
+            "citations": citations,
+        }

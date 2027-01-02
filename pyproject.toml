@@ -1,0 +1,16 @@
+[project]
+name = "ai-research-assistant"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "python-multipart",
+    "pypdf",
+    "numpy",
+    "python-dotenv",
+    "google-genai",
+]
+
+[tool.vercel]
+entrypoint = "backend.main:app"
